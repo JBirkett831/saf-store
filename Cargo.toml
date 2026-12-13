@@ -6,7 +6,19 @@ license = "MIT"
 description = "Saf Store: get Safyre apps"
 
 [dependencies]
+winit = "0.30"
+glutin = "0.32"
+glutin-winit = "0.5"
+raw-window-handle = "0.6"
+glow = "0.16"
+fontdue = "0.9.5"
+resvg = "0.45"
+png = "0.17"
+anyhow = "1"
 zbus = { version = "5", default-features = false, features = ["blocking-api", "async-io"] }
+
+[dev-dependencies]
+tempfile = "3"
 
 [features]
 # FakePk outside tests: for trying the drop without touching packages.

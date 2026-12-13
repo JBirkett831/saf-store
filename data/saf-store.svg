@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Saf Store: a water drop with an arrow down into a tray (get apps). Greyscale, like Safyre's drop. -->
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <defs>
+    <radialGradient id="body" cx="0.42" cy="0.55" r="0.62" fx="0.36" fy="0.46">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="0.6" stop-color="#e2e2e0"/>
+      <stop offset="1" stop-color="#9c9c9a"/>
+    </radialGradient>
+  </defs>
+  <path d="M128 18 C128 18 46 110 46 160 A82 82 0 0 0 210 160 C210 110 128 18 128 18 Z" fill="url(#body)" stroke="#6e6e6c" stroke-width="4"/>
+  <path d="M128 104 V176 M100 150 L128 178 L156 150" fill="none" stroke="#2a2a2a" stroke-width="12" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M90 186 V200 H166 V186" fill="none" stroke="#2a2a2a" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/>
+  <ellipse cx="98" cy="96" rx="14" ry="20" fill="#ffffff" opacity="0.7"/>
+</svg>

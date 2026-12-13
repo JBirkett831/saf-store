@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Saf Store
+Comment=Get Safyre apps
+Exec=saf-store
+Icon=saf-store
+Terminal=false
+Categories=Settings;PackageManager;
+Keywords=apps;install;store;
