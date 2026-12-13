@@ -3,3 +3,4 @@
 
 pub mod catalog;
 pub mod pk;
+pub mod store;
