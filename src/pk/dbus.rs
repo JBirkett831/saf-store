@@ -120,8 +120,42 @@ impl DbusPk {
     }
 }
 
-impl Packages for DbusPk {
-    fn list(&self) -> Result<Vec<App>, PkError> {
+/// `list` again after `restart` when it found nothing: Saf Store is
+/// itself a Safyre app, so an empty answer means PackageKit is in a bad
+/// state (seen when it starts while dnf is finishing an upgrade).
+fn with_retry<T>(
+    mut list: impl FnMut() -> Result<Vec<T>, PkError>,
+    restart: impl FnOnce(),
+) -> Result<Vec<T>, PkError> {
+    match list() {
+        Ok(v) if v.is_empty() => {
+            restart();
+            list()
+        }
+        r => r,
+    }
+}
+
+impl DbusPk {
+    /// Asks PackageKit to quit and waits (up to 20 s: it first lets
+    /// finished jobs clear, about 10 s) for it to go; the
+    /// next call starts a fresh one.
+    fn restart(&self) {
+        eprintln!("saf-store: PackageKit found no Safyre apps; restarting it");
+        let _ = self.root().map(|r| r.call_method("SuggestDaemonQuit", &()));
+        let Ok(bus) = zbus::blocking::fdo::DBusProxy::new(&self.conn) else {
+            return;
+        };
+        let name = zbus::names::BusName::try_from(SERVICE).expect("valid name");
+        for _ in 0..200 {
+            if !bus.name_has_owner(name.clone()).unwrap_or(false) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+
+    fn list_once(&self) -> Result<Vec<App>, PkError> {
         let mut found = Vec::new();
         // Metadata at most an hour old, so a new app shows up soon.
         self.transaction(
@@ -196,6 +230,12 @@ impl Packages for DbusPk {
             }
         }
         Ok(apps)
+    }
+}
+
+impl Packages for DbusPk {
+    fn list(&self) -> Result<Vec<App>, PkError> {
+        with_retry(|| self.list_once(), || self.restart())
     }
 
     fn online(&self) -> bool {
@@ -361,6 +401,34 @@ mod tests {
             steps.push(s)
         });
         (r, steps)
+    }
+
+    /// PackageKit started while dnf was finishing answers "nothing" to
+    /// everything; the store (always a Safyre app) knows that's wrong.
+    #[test]
+    fn empty_list_restarts_packagekit_and_asks_again() {
+        let mut answers = vec![Ok(vec!["saf-store"]), Ok(vec![])];
+        let mut restarts = 0;
+        let r = with_retry(|| answers.pop().unwrap(), || restarts += 1);
+        assert_eq!(r, Ok(vec!["saf-store"]));
+        assert_eq!(restarts, 1);
+    }
+
+    #[test]
+    fn a_full_list_is_not_asked_twice() {
+        let mut asked = 0;
+        let mut restarts = 0;
+        let r = with_retry(
+            || {
+                asked += 1;
+                Ok(vec!["saf3d"])
+            },
+            || restarts += 1,
+        );
+        assert_eq!((r, asked, restarts), (Ok(vec!["saf3d"]), 1, 0));
+        // Still empty after the restart: empty it is.
+        let r: Result<Vec<&str>, PkError> = with_retry(|| Ok(vec![]), || {});
+        assert_eq!(r, Ok(vec![]));
     }
 
     #[test]
