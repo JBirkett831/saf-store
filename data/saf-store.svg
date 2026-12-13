@@ -1,15 +1,18 @@
-<?xml version="1.0" encoding="UTF-8"?>
-<!-- Saf Store: a water drop with an arrow down into a tray (get apps). Greyscale, like Safyre's drop. -->
-<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <!-- Saf Store: an arrow down into a tray (get apps). A round glass drop, greyscale, like SafNet's and the rest of Safyre.
+       Copyright 2026 The Safyre OS contributors. CC BY-SA 4.0 (see LICENSE-art). -->
   <defs>
-    <radialGradient id="body" cx="0.42" cy="0.55" r="0.62" fx="0.36" fy="0.46">
+    <radialGradient id="glass" cx="0.4" cy="0.36" r="0.68">
       <stop offset="0" stop-color="#ffffff"/>
-      <stop offset="0.6" stop-color="#e2e2e0"/>
-      <stop offset="1" stop-color="#9c9c9a"/>
+      <stop offset="0.6" stop-color="#ececea"/>
+      <stop offset="1" stop-color="#c4c4c2"/>
     </radialGradient>
+    <clipPath id="inside">
+      <circle cx="64" cy="64" r="55"/>
+    </clipPath>
   </defs>
-  <path d="M128 18 C128 18 46 110 46 160 A82 82 0 0 0 210 160 C210 110 128 18 128 18 Z" fill="url(#body)" stroke="#6e6e6c" stroke-width="4"/>
-  <path d="M128 104 V176 M100 150 L128 178 L156 150" fill="none" stroke="#2a2a2a" stroke-width="12" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M90 186 V200 H166 V186" fill="none" stroke="#2a2a2a" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/>
-  <ellipse cx="98" cy="96" rx="14" ry="20" fill="#ffffff" opacity="0.7"/>
+  <circle cx="64" cy="64" r="56" fill="url(#glass)" stroke="#b4b4b2" stroke-width="2"/>
+  <circle cx="64" cy="64" r="51" fill="none" stroke="#ffffff" stroke-width="1.5" opacity="0.9"/>
+  <ellipse cx="44" cy="34" rx="15" ry="7" fill="#ffffff" opacity="0.8" transform="rotate(-24 44 34)"/>
+  <g transform="translate(64 66) scale(0.5) translate(-128 -156)"><path d="M128 104 V176 M100 150 L128 178 L156 150" fill="none" stroke="#2a2a2a" stroke-linecap="round" stroke-linejoin="round" stroke-width="12"/><path d="M90 186 V200 H166 V186" fill="none" stroke="#2a2a2a" stroke-linecap="round" stroke-linejoin="round" stroke-width="10"/></g>
 </svg>
