@@ -1,0 +1,19 @@
+[package]
+name = "saf-store"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Saf Store: get Safyre apps"
+
+[dependencies]
+
+[features]
+# FakePk outside tests: for trying the drop without touching packages.
+fake = []
+
+[lints.rust]
+unsafe_code = "deny"
+
+[[bin]]
+name = "saf-store"
+path = "src/main.rs"
