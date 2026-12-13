@@ -2,3 +2,4 @@
 //! repository, installed and removed with one click.
 
 pub mod catalog;
+pub mod pk;
