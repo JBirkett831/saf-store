@@ -12,20 +12,21 @@ use std::collections::HashMap;
 
 use zbus::{
     MatchRule, Message,
-    blocking::{Connection, MessageIterator, Proxy},
+    blocking::{Connection, Proxy},
     message::Type,
     zvariant::{OwnedObjectPath, OwnedValue},
 };
 
 use super::{Packages, PkError, Step, TAG};
-use crate::catalog::{App, PkgId, merge};
+use crate::catalog::{App, PkgId, mark_installed, merge};
 
 const SERVICE: &str = "org.freedesktop.PackageKit";
 const ROOT: &str = "/org/freedesktop/PackageKit";
 const TX: &str = "org.freedesktop.PackageKit.Transaction";
 
-/// PkFilterEnum NONE = 1.
+/// PkFilterEnum NONE = 1, INSTALLED = 2.
 const FILTER_NONE: u64 = 1 << 1;
+const FILTER_INSTALLED: u64 = 1 << 2;
 /// PkTransactionFlagEnum ONLY_TRUSTED = 1.
 const ONLY_TRUSTED: u64 = 1 << 1;
 /// PkExitEnum SUCCESS = 1, CANCELLED = 3.
@@ -69,7 +70,7 @@ impl DbusPk {
         &self,
         hints: &[&str],
         start: impl FnOnce(&Proxy) -> zbus::Result<Message>,
-        mut on_signal: impl FnMut(&str, &Message),
+        on_signal: impl FnMut(&str, &Message),
         on_step: &mut dyn FnMut(Step),
     ) -> Result<(), PkError> {
         let path: OwnedObjectPath = self
@@ -82,72 +83,25 @@ impl DbusPk {
             .and_then(|b| b.path(path.clone()))
             .map(|b| b.build())
             .map_err(|e| failed("match rule", e))?;
-        let messages =
-            MessageIterator::for_match_rule(rule, &self.conn, None).map_err(|_| PkError::Busy)?;
+        let messages = zbus::block_on(zbus::MessageStream::for_match_rule(
+            rule,
+            self.conn.inner(),
+            None,
+        ))
+        .map_err(|_| PkError::Busy)?;
         let tx = Proxy::new(&self.conn, SERVICE, path, TX).map_err(|_| PkError::Busy)?;
         let mut all = vec!["interactive=true", "locale=en_US.UTF-8", "background=false"];
         all.extend_from_slice(hints);
         tx.call_method("SetHints", &(all,))
             .map_err(|e| failed("SetHints", e))?;
         start(&tx).map_err(refused)?;
-
-        let mut error = None;
-        for msg in messages {
-            let Ok(msg) = msg else {
-                return Err(PkError::Busy);
-            };
-            let member = msg
-                .header()
-                .member()
-                .map(|m| m.to_string())
-                .unwrap_or_default();
-            match member.as_str() {
-                "ErrorCode" => {
-                    let (code, details): (u32, String) = msg
-                        .body()
-                        .deserialize()
-                        .map_err(|e| failed("ErrorCode", e))?;
-                    error = Some(match code {
-                        ERROR_CANCELLED | ERROR_NOT_AUTHORIZED => PkError::Cancelled,
-                        _ => PkError::Failed(format!("error {code}: {details}")),
-                    });
-                }
-                "Finished" => {
-                    let (exit, _runtime): (u32, u32) = msg
-                        .body()
-                        .deserialize()
-                        .map_err(|e| failed("Finished", e))?;
-                    return match (exit, error) {
-                        (EXIT_SUCCESS, None) => Ok(()),
-                        (_, Some(e)) => Err(e),
-                        (EXIT_CANCELLED, None) => Err(PkError::Cancelled),
-                        (exit, None) => Err(PkError::Failed(format!("exit {exit}"))),
-                    };
-                }
-                "Destroy" => return Err(error.unwrap_or(PkError::Busy)),
-                "PropertiesChanged" => {
-                    let (_iface, changed, _gone): (
-                        String,
-                        HashMap<String, OwnedValue>,
-                        Vec<String>,
-                    ) = msg
-                        .body()
-                        .deserialize()
-                        .map_err(|e| failed("PropertiesChanged", e))?;
-                    let get = |k: &str| changed.get(k).and_then(|v| u32::try_from(v).ok());
-                    if get("Status") == Some(STATUS_WAIT) {
-                        on_step(Step::Waiting);
-                    }
-                    match get("Percentage") {
-                        Some(PERCENT_UNKNOWN) => on_step(Step::Waiting),
-                        Some(p) => on_step(Step::Percent(p.min(100) as u8)),
-                        None => {}
-                    }
-                }
-                other => on_signal(other, &msg),
-            }
-        }
-        Err(PkError::Busy)
+        let events = Events::new(messages);
+        drive(
+            events,
+            || tx.get_property::<u32>("Status").is_ok(),
+            on_signal,
+            on_step,
+        )
     }
 
     fn job(&self, method: &str, id: &PkgId, on: &mut dyn FnMut(Step)) -> Result<(), PkError> {
@@ -189,6 +143,28 @@ impl Packages for DbusPk {
         if apps.is_empty() {
             return Ok(apps);
         }
+        // Installed is by name: a copy installed from the ISO's own repo,
+        // or from before the app carried the tag, is installed too.
+        let names: Vec<String> = apps.iter().map(|a| a.package.clone()).collect();
+        let mut installed = Vec::new();
+        self.transaction(
+            &[],
+            |tx| tx.call_method("Resolve", &(FILTER_INSTALLED, names)),
+            |member, msg| {
+                if member == "Package"
+                    && let Ok((_info, id, _summary)) =
+                        msg.body().deserialize::<(u32, String, String)>()
+                    && let Some(id) = PkgId::parse(&id)
+                {
+                    installed.push(id);
+                }
+            },
+            &mut |_| {},
+        )?;
+        for a in &mut apps {
+            a.installed = false;
+        }
+        mark_installed(&mut apps, &installed);
         let ids: Vec<String> = apps.iter().map(|a| a.id.to_id()).collect();
         let mut descriptions = HashMap::new();
         // Descriptions are a nicety: the list stands without them.
@@ -241,6 +217,116 @@ impl Packages for DbusPk {
     }
 }
 
+/// What the signal loop sees next.
+enum Event {
+    Signal(Message),
+    /// Nothing for [`QUIET`].
+    Quiet,
+    /// The bus connection ended.
+    Gone,
+}
+
+/// Silence after which the store checks the transaction still exists.
+const QUIET: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// A transaction's signals, with [`Event::Quiet`] after each quiet spell.
+struct Events {
+    stream: zbus::MessageStream,
+}
+
+impl Events {
+    fn new(stream: zbus::MessageStream) -> Events {
+        Events { stream }
+    }
+}
+
+impl Iterator for Events {
+    type Item = Event;
+
+    fn next(&mut self) -> Option<Event> {
+        use futures_lite::StreamExt as _;
+        let stream = &mut self.stream;
+        Some(zbus::block_on(futures_lite::future::or(
+            async {
+                match stream.next().await {
+                    Some(Ok(m)) => Event::Signal(m),
+                    _ => Event::Gone,
+                }
+            },
+            async {
+                async_io::Timer::after(QUIET).await;
+                Event::Quiet
+            },
+        )))
+    }
+}
+
+/// Follows one transaction's signals to its end: `Finished` (with any
+/// `ErrorCode` before it) or `Destroy`. After a quiet spell `alive` is
+/// asked; a transaction that's gone (PackageKit restarted) ends as Busy.
+fn drive(
+    events: impl Iterator<Item = Event>,
+    mut alive: impl FnMut() -> bool,
+    mut on_signal: impl FnMut(&str, &Message),
+    on_step: &mut dyn FnMut(Step),
+) -> Result<(), PkError> {
+    let mut error = None;
+    for ev in events {
+        let msg = match ev {
+            Event::Signal(m) => m,
+            Event::Quiet if alive() => continue,
+            Event::Quiet | Event::Gone => return Err(PkError::Busy),
+        };
+        let member = msg
+            .header()
+            .member()
+            .map(|m| m.to_string())
+            .unwrap_or_default();
+        match member.as_str() {
+            "ErrorCode" => {
+                let (code, details): (u32, String) = msg
+                    .body()
+                    .deserialize()
+                    .map_err(|e| failed("ErrorCode", e))?;
+                error = Some(match code {
+                    ERROR_CANCELLED | ERROR_NOT_AUTHORIZED => PkError::Cancelled,
+                    _ => PkError::Failed(format!("error {code}: {details}")),
+                });
+            }
+            "Finished" => {
+                let (exit, _runtime): (u32, u32) = msg
+                    .body()
+                    .deserialize()
+                    .map_err(|e| failed("Finished", e))?;
+                return match (exit, error) {
+                    (EXIT_SUCCESS, None) => Ok(()),
+                    (_, Some(e)) => Err(e),
+                    (EXIT_CANCELLED, None) => Err(PkError::Cancelled),
+                    (exit, None) => Err(PkError::Failed(format!("exit {exit}"))),
+                };
+            }
+            "Destroy" => return Err(error.unwrap_or(PkError::Busy)),
+            "PropertiesChanged" => {
+                let (_iface, changed, _gone): (String, HashMap<String, OwnedValue>, Vec<String>) =
+                    msg.body()
+                        .deserialize()
+                        .map_err(|e| failed("PropertiesChanged", e))?;
+                let get = |k: &str| changed.get(k).and_then(|v| u32::try_from(v).ok());
+                if get("Status") == Some(STATUS_WAIT) {
+                    on_step(Step::Waiting);
+                }
+                match get("Percentage") {
+                    Some(PERCENT_UNKNOWN) => on_step(Step::Waiting),
+                    Some(p) => on_step(Step::Percent(p.min(100) as u8)),
+                    None => {}
+                }
+            }
+            other => on_signal(other, &msg),
+        }
+    }
+    Err(PkError::Busy)
+}
+
 fn failed(what: &str, e: impl std::fmt::Display) -> PkError {
     PkError::Failed(format!("{what}: {e}"))
 }
@@ -253,5 +339,86 @@ fn refused(e: zbus::Error) -> PkError {
         PkError::Cancelled
     } else {
         failed("PackageKit", text)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn signal<B: serde::Serialize + zbus::zvariant::DynamicType>(member: &str, body: &B) -> Event {
+        Event::Signal(
+            Message::signal("/1", TX, member)
+                .unwrap()
+                .build(body)
+                .unwrap(),
+        )
+    }
+
+    fn run(events: Vec<Event>, alive: bool) -> (Result<(), PkError>, Vec<Step>) {
+        let mut steps = Vec::new();
+        let r = drive(events.into_iter(), || alive, |_, _| {}, &mut |s| {
+            steps.push(s)
+        });
+        (r, steps)
+    }
+
+    #[test]
+    fn finished_ok() {
+        assert_eq!(
+            run(vec![signal("Finished", &(EXIT_SUCCESS, 5u32))], true).0,
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn refused_is_cancelled() {
+        let evs = vec![
+            signal("ErrorCode", &(ERROR_NOT_AUTHORIZED, "no".to_string())),
+            signal("Finished", &(2u32, 0u32)),
+        ];
+        assert_eq!(run(evs, true).0, Err(PkError::Cancelled));
+    }
+
+    #[test]
+    fn other_error_fails() {
+        let evs = vec![
+            signal("ErrorCode", &(8u32, "not found".to_string())),
+            signal("Finished", &(2u32, 0u32)),
+        ];
+        assert!(matches!(run(evs, true).0, Err(PkError::Failed(_))));
+    }
+
+    #[test]
+    fn quiet_while_alive_keeps_waiting() {
+        let evs = vec![
+            Event::Quiet,
+            Event::Quiet,
+            signal("Finished", &(EXIT_SUCCESS, 0u32)),
+        ];
+        assert_eq!(run(evs, true).0, Ok(()));
+    }
+
+    /// PackageKit restarted mid-job: the row must not wait forever.
+    #[test]
+    fn quiet_and_gone_is_busy() {
+        assert_eq!(run(vec![Event::Quiet], false).0, Err(PkError::Busy));
+        assert_eq!(run(vec![Event::Gone], true).0, Err(PkError::Busy));
+    }
+
+    #[test]
+    fn progress_becomes_steps() {
+        let mut changed: HashMap<String, zbus::zvariant::Value> = HashMap::new();
+        changed.insert("Percentage".into(), 40u32.into());
+        let mut unknown: HashMap<String, zbus::zvariant::Value> = HashMap::new();
+        unknown.insert("Percentage".into(), PERCENT_UNKNOWN.into());
+        let evs = vec![
+            signal("PropertiesChanged", &(TX, unknown, Vec::<String>::new())),
+            signal("PropertiesChanged", &(TX, changed, Vec::<String>::new())),
+            signal("Finished", &(EXIT_SUCCESS, 0u32)),
+        ];
+        let (r, steps) = run(evs, true);
+        assert_eq!(r, Ok(()));
+        assert_eq!(steps, [Step::Waiting, Step::Percent(40)]);
     }
 }

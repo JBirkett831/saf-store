@@ -176,7 +176,27 @@ impl Store {
         self.loaded = true;
         match r {
             Ok((apps, online)) => {
+                let was: HashMap<String, bool> = self
+                    .apps
+                    .iter()
+                    .map(|a| (a.package.clone(), a.installed))
+                    .collect();
                 self.apps = apps;
+                // Rows the fresh list makes stale: a question about an app
+                // that's gone, a failure the app has since got past.
+                for (p, row) in self.rows.iter_mut() {
+                    let now = self.apps.iter().find(|a| &a.package == p);
+                    let stale = match row {
+                        RowState::ConfirmRemove => {
+                            !now.is_some_and(|a| a.installed && a.removable())
+                        }
+                        RowState::Failed(_) => now.map(|a| a.installed) != was.get(p).copied(),
+                        _ => false,
+                    };
+                    if stale {
+                        *row = RowState::Idle;
+                    }
+                }
                 self.online = online;
                 self.list_failed = false;
             }
@@ -481,6 +501,24 @@ mod tests {
         s.on_list(Ok((gone, true)));
         assert_eq!(s.button("saf3d"), Some(INSTALL));
         assert!(!s.can_remove("saf3d"));
+    }
+
+    /// Removed in a terminal while the store asked "Remove X?": the
+    /// question goes; installed elsewhere after a failure: the line goes.
+    #[test]
+    fn refresh_clears_stale_questions_and_failures() {
+        let mut s = store();
+        s.act(Act::AskRemove("saf3d".into()));
+        s.act(Act::Install("safyre-voice".into()));
+        s.on_done("safyre-voice", Err(PkError::Failed("x".into())));
+        let mut changed = apps();
+        for a in &mut changed {
+            a.installed = a.package != "saf3d";
+        }
+        s.on_list(Ok((changed, true)));
+        assert_eq!(s.rows.get("saf3d"), Some(&RowState::Idle));
+        assert_eq!(s.rows.get("safyre-voice"), Some(&RowState::Idle));
+        assert_eq!(s.button("saf3d"), Some(INSTALL));
     }
 
     #[test]

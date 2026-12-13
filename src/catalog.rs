@@ -72,7 +72,7 @@ impl App {
 
 /// The apps among PackageKit's (id, summary, installed) answers: Safyre's
 /// repository only, no source packages, one per package (the installed
-/// one if any, else the first offered), sorted by name.
+/// one if any, else the newest offered), sorted by name.
 pub fn merge(found: Vec<(PkgId, String, bool)>) -> Vec<App> {
     let mut apps: Vec<App> = Vec::new();
     for (id, summary, installed) in found {
@@ -90,12 +90,106 @@ pub fn merge(found: Vec<(PkgId, String, bool)>) -> Vec<App> {
         };
         match apps.iter_mut().find(|a| a.package == app.package) {
             Some(old) if app.installed && !old.installed => *old = app,
+            Some(old)
+                if app.installed == old.installed
+                    && rpm_cmp(&app.id.version, &old.id.version).is_gt() =>
+            {
+                *old = app
+            }
             Some(_) => {}
             None => apps.push(app),
         }
     }
     apps.sort_by_key(|a| (a.name.to_lowercase(), a.package.clone()));
     apps
+}
+
+/// Marks the apps among `installed` (PackageKit's installed packages, by
+/// name, wherever they were installed from) as installed, with that
+/// package's id for removing it.
+pub fn mark_installed(apps: &mut [App], installed: &[PkgId]) {
+    for a in apps {
+        if let Some(id) = installed
+            .iter()
+            .find(|i| i.name == a.package && i.arch != "src")
+        {
+            a.installed = true;
+            a.id = id.clone();
+        }
+    }
+}
+
+/// Compares two package versions (`[epoch:]version-release`) the way rpm
+/// does: digit runs as numbers, letter runs as text, a digit run beats a
+/// letter run, separators only separate.
+pub fn rpm_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    let split = |v: &str| match v.split_once(':') {
+        Some((e, rest)) if e.chars().all(|c| c.is_ascii_digit()) => {
+            (e.parse::<u64>().unwrap_or(0), rest.to_string())
+        }
+        _ => (0, v.to_string()),
+    };
+    let ((ea, a), (eb, b)) = (split(a), split(b));
+    let vr = |s: &str| -> (String, String) {
+        match s.rsplit_once('-') {
+            Some((v, r)) => (v.into(), r.into()),
+            None => (s.into(), String::new()),
+        }
+    };
+    let ((va, ra), (vb, rb)) = (vr(&a), vr(&b));
+    ea.cmp(&eb)
+        .then_with(|| vercmp(&va, &vb))
+        .then_with(|| vercmp(&ra, &rb))
+}
+
+/// rpm's rpmvercmp on one part (a version or a release).
+fn vercmp(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering::*;
+    let (mut a, mut b) = (a.as_bytes(), b.as_bytes());
+    loop {
+        let skip =
+            |s: &[u8]| -> usize { s.iter().take_while(|c| !c.is_ascii_alphanumeric()).count() };
+        a = &a[skip(a)..];
+        b = &b[skip(b)..];
+        if a.is_empty() || b.is_empty() {
+            break;
+        }
+        let num = a[0].is_ascii_digit();
+        let run = |s: &[u8]| -> usize {
+            s.iter()
+                .take_while(|c| {
+                    if num {
+                        c.is_ascii_digit()
+                    } else {
+                        c.is_ascii_alphabetic()
+                    }
+                })
+                .count()
+        };
+        let (ra, rb) = (run(a), run(b));
+        if rb == 0 {
+            return if num { Greater } else { Less };
+        }
+        let (sa, sb) = (&a[..ra], &b[..rb]);
+        let ord = if num {
+            let trim =
+                |s: &[u8]| -> Vec<u8> { s.iter().skip_while(|c| **c == b'0').copied().collect() };
+            let (ta, tb) = (trim(sa), trim(sb));
+            ta.len().cmp(&tb.len()).then(ta.cmp(&tb))
+        } else {
+            sa.cmp(sb)
+        };
+        if ord != Equal {
+            return ord;
+        }
+        a = &a[ra..];
+        b = &b[rb..];
+    }
+    match (a.is_empty(), b.is_empty()) {
+        (true, true) => Equal,
+        (true, false) => Less,
+        _ => Greater,
+    }
 }
 
 /// The apps whose name, one-liner or description contains `q` (any case);
@@ -213,6 +307,71 @@ mod tests {
         assert_eq!(apps[0].name, "Saf3D");
         assert_eq!(apps[1].line, "private web browser");
         assert!(apps.iter().all(|a| a.description.is_empty()));
+    }
+
+    #[test]
+    fn newest_available_build_wins() {
+        let found = vec![
+            (
+                id("saf3d", "0.6.0-0.9.fc45", "aarch64", SAF),
+                "Saf3D: old".into(),
+                false,
+            ),
+            (
+                id("saf3d", "0.6.0-0.10.fc45", "aarch64", SAF),
+                "Saf3D: new".into(),
+                false,
+            ),
+            (
+                id("saf3d", "0.6.0-0.2.fc45", "aarch64", SAF),
+                "Saf3D: older".into(),
+                false,
+            ),
+        ];
+        let apps = merge(found);
+        assert_eq!(apps[0].id.version, "0.6.0-0.10.fc45");
+        assert_eq!(apps[0].line, "new");
+    }
+
+    #[test]
+    fn rpm_versions_compare_like_rpm() {
+        use std::cmp::Ordering::*;
+        assert_eq!(rpm_cmp("0.6.0-0.10.fc45", "0.6.0-0.9.fc45"), Greater);
+        assert_eq!(rpm_cmp("1.0-1", "1.0-1"), Equal);
+        assert_eq!(rpm_cmp("1.0a-1", "1.0-1"), Greater);
+        assert_eq!(rpm_cmp("2.0-1", "10.0-1"), Less);
+        assert_eq!(
+            rpm_cmp("1.0-0.1.20261212git66bb788", "1.0-0.1.20261210git9a9ae03"),
+            Greater
+        );
+    }
+
+    /// An app installed from another copy of Safyre's repo (the ISO's
+    /// local repo) or before it carried the tag is still installed.
+    #[test]
+    fn installed_by_name_whatever_its_origin() {
+        let mut apps = merge(vec![(
+            id("safyre-settings", "0.1.0-0.10", "aarch64", SAF),
+            "Safyre Settings: change things".into(),
+            false,
+        )]);
+        let installed = id(
+            "safyre-settings",
+            "0.1.0-0.9",
+            "aarch64",
+            "installed:safyre-local",
+        );
+        mark_installed(&mut apps, std::slice::from_ref(&installed));
+        assert!(apps[0].installed);
+        assert_eq!(apps[0].id, installed, "Remove takes the installed one");
+        // Not installed stays so.
+        let mut apps2 = merge(vec![(
+            id("saf3d", "1-1", "noarch", SAF),
+            "Saf3D: x".into(),
+            false,
+        )]);
+        mark_installed(&mut apps2, &[installed]);
+        assert!(!apps2[0].installed);
     }
 
     #[test]

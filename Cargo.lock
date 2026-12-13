@@ -1698,13 +1698,16 @@ name = "saf-store"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-io",
  "fontdue",
+ "futures-lite",
  "glow",
  "glutin",
  "glutin-winit",
  "png",
  "raw-window-handle",
  "resvg",
+ "serde",
  "tempfile",
  "winit",
  "zbus",
